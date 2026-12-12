@@ -33,56 +33,10 @@ use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
 use crate::metrics;
+use crate::middleware::AuthenticatedUser;
+use crate::policy::{Action, ActionContext};
 
 use common_utils::auth::TokenService;
-
-/// Extract user ID from request.
-///
-/// EXT-05: Dual auth -- checks JWT Bearer token first (via auth_service),
-/// falls back to X-User-Id header for backward compatibility with paper trading.
-/// Returns (user_id, is_authenticated) where is_authenticated=true means JWT was used.
-async fn extract_user_id(
-    req: &HttpRequest,
-    state: &TradeManagementState,
-) -> Result<(Uuid, bool), HttpResponse> {
-    // Try JWT Bearer token first
-    if let Some(auth_header) = req.headers().get("Authorization") {
-        if let Ok(auth_str) = auth_header.to_str() {
-            if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                if let Some(ref token_service) = state.token_service {
-                    match token_service.verify_access_token(token) {
-                        Ok(claims) => {
-                            if let Ok(user_id) = Uuid::parse_str(&claims.sub) {
-                                return Ok((user_id, true));
-                            }
-                        }
-                        Err(_) => {
-                            return Err(error_response(
-                                StatusCode::UNAUTHORIZED,
-                                "Invalid or expired token",
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fall back to X-User-Id header (paper trading / backward compat)
-    match req.headers().get("X-User-Id") {
-        Some(value) => match value.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) {
-            Some(id) => Ok((id, false)),
-            None => Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid user ID format",
-            )),
-        },
-        None => Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "X-User-Id header or Authorization Bearer token required",
-        )),
-    }
-}
 
 fn error_response(status: StatusCode, message: &str) -> HttpResponse {
     HttpResponse::build(status).json(ApiResponse::<()>::error(message.to_string()))
@@ -109,7 +63,7 @@ use crate::services::WsSubscriptionManager;
 /// AUD-04 FR-5: Time-bounded idempotency cache for trade creation.
 /// Stores responses keyed by idempotency key with a 5-minute TTL.
 pub struct IdempotencyCache {
-    entries: tokio::sync::RwLock<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    entries: tokio::sync::RwLock<HashMap<(Uuid, String), (std::time::Instant, serde_json::Value)>>,
 }
 
 impl IdempotencyCache {
@@ -119,22 +73,21 @@ impl IdempotencyCache {
         }
     }
 
-    /// Check if a response is cached for the given key.
-    /// Prunes expired entries (> 5 min) on each call.
-    pub async fn get(&self, key: &str) -> Option<serde_json::Value> {
+    pub async fn get(&self, user_id: Uuid, key: &str) -> Option<serde_json::Value> {
         let mut entries = self.entries.write().await;
         let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(300);
         entries.retain(|_, (t, _)| *t > cutoff);
 
-        entries.get(key).map(|(_, response)| response.clone())
+        entries
+            .get(&(user_id, key.to_string()))
+            .map(|(_, response)| response.clone())
     }
 
-    /// Store a response for the given idempotency key.
-    pub async fn store(&self, key: String, response: serde_json::Value) {
+    pub async fn store(&self, user_id: Uuid, key: String, response: serde_json::Value) {
         self.entries
             .write()
             .await
-            .insert(key, (std::time::Instant::now(), response));
+            .insert((user_id, key), (std::time::Instant::now(), response));
     }
 }
 
@@ -591,35 +544,32 @@ fn order_group_to_response_with_orders(
 /// only marked as `risk_validated = true` after the Decision Loop approves.
 pub async fn create_trade(
     req: HttpRequest,
+    user: AuthenticatedUser,
     body: web::Json<CreateTradeRequest>,
     state: web::Data<TradeManagementState>,
 ) -> HttpResponse {
-    let (user_id, is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
-
-    // EXT-05 FR-5: Execution mode routing — "live" requires JWT authentication
-    let execution_mode = req
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&body.symbol),
+            ..Default::default()
+        },
+    ) {
+        return resp;
+    }
+    let user_id = user.user_id;
+    let is_authenticated = req
         .headers()
         .get("X-Execution-Mode")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("shadow");
+        != Some("shadow");
 
-    if execution_mode == "live" && !is_authenticated {
-        return HttpResponse::Forbidden().json(ApiResponse::<()>::error(
-            "Live execution requires authentication. Use Authorization: Bearer <token>".to_string(),
-        ));
-    }
-
-    // EXT-21 FR-3: Reject live trades when CCXT sidecar not configured
     if is_authenticated && state.trade_manager_live.is_none() {
         return HttpResponse::ServiceUnavailable().json(ApiResponse::<()>::error(
             "Live trading unavailable — CCXT sidecar not configured".to_string(),
         ));
     }
 
-    // EXT-21 FR-2: Determine execution mode for response
     let execution_mode_label = if is_authenticated { "live" } else { "shadow" };
 
     // AUD-01 FR-1: Acquire per-user semaphore to serialize live trade creation.
@@ -662,10 +612,9 @@ pub async fn create_trade(
         Some(trimmed) => Some(trimmed.to_string()),
     };
 
-    // AUD-04 FR-4/FR-6: Check idempotency key (from body or Idempotency-Key header)
     let idempotency_key = req.idempotency_key.clone();
     if let Some(ref key) = idempotency_key {
-        if let Some(cached) = state.idempotency_cache.get(key).await {
+        if let Some(cached) = state.idempotency_cache.get(user_id, key).await {
             tracing::info!("Idempotency cache hit: key={}", key);
             return HttpResponse::Ok().json(cached);
         }
@@ -1050,9 +999,10 @@ pub async fn create_trade(
         let exchange_name: Option<String> = match (exchange_account_id, state.pool.as_ref()) {
             (Some(acc_id), Some(pool)) => {
                 sqlx::query_scalar::<_, String>(
-                    "SELECT exchange_name FROM exchange_accounts WHERE id = $1"
+                    "SELECT exchange_name FROM exchange_accounts WHERE id = $1 AND user_id = $2",
                 )
                 .bind(acc_id)
+                .bind(user_id)
                 .fetch_optional(pool)
                 .await
                 .ok()
@@ -1311,12 +1261,14 @@ pub async fn create_trade(
         let api_response = ApiResponse::success(response);
         if let Some(ref key) = idempotency_key {
             if let Ok(cached) = serde_json::to_value(&api_response) {
-                state.idempotency_cache.store(key.clone(), cached).await;
+                state
+                    .idempotency_cache
+                    .store(user_id, key.clone(), cached)
+                    .await;
             }
         }
         HttpResponse::Created().json(api_response)
     } else {
-        // Order placed but no group (no SL/TP)
         let fallback_response = ApiResponse::success(TradeGroupResponse {
             id: placed_order.id,
             symbol: placed_order.symbol,
@@ -1336,7 +1288,10 @@ pub async fn create_trade(
         });
         if let Some(ref key) = idempotency_key {
             if let Ok(cached) = serde_json::to_value(&fallback_response) {
-                state.idempotency_cache.store(key.clone(), cached).await;
+                state
+                    .idempotency_cache
+                    .store(user_id, key.clone(), cached)
+                    .await;
             }
         }
         HttpResponse::Created().json(fallback_response)
@@ -1361,14 +1316,14 @@ pub async fn create_trade(
 /// fallback row per FR-10 (the Alt+X confirm button remains enabled and the
 /// trade path falls through to baseline on its own).
 pub async fn preview_trade_sizing(
-    req: HttpRequest,
+    user: AuthenticatedUser,
     body: web::Json<CreateTradeRequest>,
     state: web::Data<TradeManagementState>,
 ) -> HttpResponse {
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return resp;
+    }
+    let user_id = user.user_id;
 
     let req = body.into_inner();
 
@@ -1448,11 +1403,14 @@ pub async fn preview_trade_sizing(
 }
 
 /// GET /trades - List active trade groups for user
-pub async fn list_trades(state: web::Data<TradeManagementState>, req: HttpRequest) -> HttpResponse {
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+pub async fn list_trades(
+    user: AuthenticatedUser,
+    state: web::Data<TradeManagementState>,
+) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return resp;
+    }
+    let user_id = user.user_id;
 
     let groups = state.engine_handle.list_trade_groups(user_id).await;
 
@@ -1479,15 +1437,15 @@ pub async fn list_trades(state: web::Data<TradeManagementState>, req: HttpReques
 
 /// GET /trades/{id} - Get trade group details
 pub async fn get_trade(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
 
     if let Some(group) = state.engine_handle.get_trade_group(group_id).await {
         if group.user_id != user_id {
@@ -1505,16 +1463,16 @@ pub async fn get_trade(
 /// For Pending groups, recalculates position size to maintain constant risk.
 /// For Active groups, only updates the SL price (position already open).
 pub async fn update_stop_loss(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     body: web::Json<UpdateStopLossRequest>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
     let new_sl_price = body.price;
 
     // Gather group info for recalculation (both Pending and Active)
@@ -1736,16 +1694,16 @@ pub async fn update_stop_loss(
 
 /// PUT /trades/{id}/tp - Add or update take profit
 pub async fn update_take_profit(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     body: web::Json<UpdateTakeProfitRequest>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
     let req = body.into_inner();
 
     let percent = req.percent_to_close.unwrap_or(Decimal::from(100));
@@ -1791,16 +1749,16 @@ pub async fn update_take_profit(
 /// 4. Creating a new order at the new price
 /// 5. Updating the group's entry_order_id index
 pub async fn update_entry_price(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     body: web::Json<UpdateEntryPriceRequest>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
     let new_entry_price = body.price;
 
     // Get group and entry order via actor
@@ -1968,16 +1926,16 @@ pub async fn update_entry_price(
 
 /// PUT /trades/{id}/breakeven - Enable break-even automation
 pub async fn enable_break_even(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     body: web::Json<EnableBreakEvenRequest>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
     let req = body.into_inner();
 
     // Verify ownership first
@@ -2013,15 +1971,21 @@ pub async fn enable_break_even(
 
 /// DELETE /trades/{id} - Cancel entire trade group
 pub async fn cancel_trade(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     state: web::Data<TradeManagementState>,
     req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
     let group_id = path.into_inner();
-    let (user_id, is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
+    let is_authenticated = req
+        .headers()
+        .get("X-Execution-Mode")
+        .and_then(|v| v.to_str().ok())
+        != Some("shadow");
 
     // Get group info via actor
     let group = match state.engine_handle.get_trade_group(group_id).await {
@@ -2246,13 +2210,19 @@ pub async fn cancel_trade(
 /// HL-09 FR-11: POST /trades/cleanup — Cancel all non-terminal order groups for a user.
 /// Used to purge stale/ghost orders from debugging sessions.
 pub async fn cleanup_stale_trades(
+    user: AuthenticatedUser,
     state: web::Data<TradeManagementState>,
     req: HttpRequest,
 ) -> HttpResponse {
-    let (user_id, is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = user.authorize_or_403(Action::Trade, &ActionContext::default()) {
+        return resp;
+    }
+    let user_id = user.user_id;
+    let is_authenticated = req
+        .headers()
+        .get("X-Execution-Mode")
+        .and_then(|v| v.to_str().ok())
+        != Some("shadow");
 
     let groups = state.engine_handle.list_trade_groups(user_id).await;
     let mut cancelled_count = 0u32;
@@ -2346,15 +2316,15 @@ pub struct ManagementStatusResponse {
 
 /// GET /trades/{id}/management - Get automated management status for a position
 pub async fn get_trade_management(
+    user: AuthenticatedUser,
     path: web::Path<Uuid>,
     state: web::Data<TradeManagementState>,
-    req: HttpRequest,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return resp;
+    }
     let position_id = path.into_inner();
-    let (user_id, _is_authenticated) = match extract_user_id(&req, &state).await {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
 
     // FR-3.4: Check both managers for the position
     let managers: Vec<&Arc<TradeManagerService>> = [
@@ -3326,20 +3296,20 @@ mod tests {
     #[tokio::test]
     async fn test_idempotency_cache_expiry() {
         let cache = IdempotencyCache::new();
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
 
-        // Store an entry
         cache
             .store(
+                user_a,
                 "test-key".to_string(),
                 serde_json::json!({"success": true}),
             )
             .await;
 
-        // Should be retrievable immediately
-        assert!(cache.get("test-key").await.is_some());
-
-        // Non-existent key returns None
-        assert!(cache.get("non-existent").await.is_none());
+        assert!(cache.get(user_a, "test-key").await.is_some());
+        assert!(cache.get(user_b, "test-key").await.is_none());
+        assert!(cache.get(user_a, "non-existent").await.is_none());
     }
 
     // QNT-01b T3: /trades/preview handler tests.

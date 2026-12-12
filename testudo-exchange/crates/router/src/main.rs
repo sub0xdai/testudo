@@ -83,12 +83,10 @@ fn is_origin_allowed(origin: &str, allowed_origins: &str) -> bool {
         return true;
     }
 
-    // Chrome: pin to specific extension ID(s) via env var
     if origin.starts_with("chrome-extension://") {
         let ext_origins = std::env::var("ALLOWED_EXTENSION_ORIGINS").unwrap_or_default();
         if ext_origins.is_empty() {
-            // No pinning configured — allow any (dev mode)
-            return true;
+            return cfg!(debug_assertions);
         }
         return ext_origins.split(',').any(|o| o.trim() == origin);
     }
@@ -145,7 +143,7 @@ async fn main() -> std::io::Result<()> {
     // AUD-05 FR-1: Structured JSON logging via tracing-subscriber
     // Falls back to RUST_LOG env var; defaults to "debug" if unset.
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(env_filter)
@@ -1165,7 +1163,7 @@ async fn main() -> std::io::Result<()> {
                             // Authenticated auth routes (JWT required)
                             .service(
                                 web::scope("")
-                                    .wrap(JwtMiddleware::new(token_service.clone()))
+                                    .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                                     .route("/logout", web::post().to(auth::logout))
                                     .route("/revoke-all", web::post().to(auth::revoke_all))
                                     .route("/me", web::get().to(auth::me))
@@ -1265,43 +1263,37 @@ async fn main() -> std::io::Result<()> {
                             .route("", web::put().to(risk_config::update_risk_config)), // PUT /risk-config
                     )
                     .service(
-                        // QNT-01a: User settings (Dynamic Risk toggle + unlock gate)
                         web::scope("/user")
-                            .wrap(JwtMiddleware::new(token_service.clone()))
+                            .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                             .route("/settings", web::get().to(user_settings::get_user_settings))
                             .route("/settings", web::patch().to(user_settings::patch_user_settings)),
                     )
                     .service(
-                        // RSK-01: Unified risk snapshot aggregating across all venues
                         web::scope("/risk")
                             .wrap(JwtMiddleware::new(token_service.clone()))
-                            .route("/snapshot", web::get().to(risk::get_snapshot)), // GET /risk/snapshot
+                            .route("/snapshot", web::get().to(risk::get_snapshot)),
                     )
                     .service(
-                        // RSK-03: AI trade coach — weekly report + banner state
                         web::scope("/coach")
-                            .wrap(JwtMiddleware::new(token_service.clone()))
-                            .route("/latest", web::get().to(coach::get_latest)) // GET /coach/latest
-                            .route("/archive", web::get().to(coach::get_archive)) // GET /coach/archive
-                            .route("/preference", web::get().to(coach::get_preference)) // GET /coach/preference
-                            .route("/preference", web::patch().to(coach::update_preference)) // PATCH /coach/preference
-                            .route("/mark-viewed", web::post().to(coach::mark_viewed)) // POST /coach/mark-viewed
+                            .wrap(JwtMiddleware::siwe_only(token_service.clone()))
+                            .route("/latest", web::get().to(coach::get_latest))
+                            .route("/archive", web::get().to(coach::get_archive))
+                            .route("/preference", web::get().to(coach::get_preference))
+                            .route("/preference", web::patch().to(coach::update_preference))
+                            .route("/mark-viewed", web::post().to(coach::mark_viewed))
                             .route(
                                 "/{report_id}/dismiss-banner",
                                 web::patch().to(coach::dismiss_banner),
-                            ), // PATCH /coach/{id}/dismiss-banner
+                            ),
                     )
                     .service(
-                        // TS-01: TypeSafe judgements. `data: null` when
-                        // unavailable, never an HTTP error.
                         web::scope("/judgment")
                             .wrap(JwtMiddleware::new(token_service.clone()))
                             .route("/pre-trade", web::post().to(judgment::pre_trade)),
                     )
                     .service(
-                        // ENG-01a/ENG-01b: Dignitas score + public identity
                         web::scope("/dignitas")
-                            .wrap(JwtMiddleware::new(token_service.clone()))
+                            .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                             .route("/me", web::get().to(dignitas::get_me))
                             .route("/history", web::get().to(dignitas::get_history))
                             .route("/preferences", web::patch().to(dignitas::patch_preferences))
@@ -1363,7 +1355,7 @@ async fn main() -> std::io::Result<()> {
                     // HIST-01: Trade history import routes
                     .service(
                         web::scope("/trades/import")
-                            .wrap(JwtMiddleware::new(token_service.clone()))
+                            .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                             .route("", web::post().to(imports::start_import)) // POST /trades/import
                             .route("/status", web::get().to(imports::import_status)), // GET /trades/import/status
                     )
@@ -1409,19 +1401,17 @@ async fn main() -> std::io::Result<()> {
                     // Agent API keys — scoped credentials for autonomous agents (AGENT-07)
                     .service(
                         web::scope("/agent-keys")
-                            .wrap(JwtMiddleware::new(token_service.clone()))
+                            .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                             .route("", web::post().to(agent_keys::create_key))
                             .route("", web::get().to(agent_keys::list_keys))
                             .route("/{key_id}", web::delete().to(agent_keys::revoke_key))
                             .route("/{key_id}", web::patch().to(agent_keys::update_key)),
                     )
-                    // Onboarding status — single-call agent readiness check (AGENT-06)
                     .service(
                         web::scope("/onboarding")
                             .wrap(JwtMiddleware::new(token_service.clone()))
                             .route("/status", web::get().to(onboarding::get_status)),
                     )
-                    // Agent signal endpoint — programmatic trade execution
                     .service(
                         web::scope("/signals")
                             .wrap(JwtMiddleware::new(token_service.clone()))
@@ -1429,12 +1419,13 @@ async fn main() -> std::io::Result<()> {
                     )
                     .service(
                         web::scope("/paper")
+                            .wrap(JwtMiddleware::new(token_service.clone()))
                             .app_data(trade_state.clone())
                             .route(
                                 "/balances",
                                 web::get().to(paper_balance::get_paper_balances),
-                            ) // GET /paper/balances
-                            .route("/reset", web::post().to(paper_balance::reset_paper_balance)), // POST /paper/reset
+                            )
+                            .route("/reset", web::post().to(paper_balance::reset_paper_balance)),
                     ),
             )
             // API v2 - Columnar wire format for efficiency
@@ -1452,7 +1443,7 @@ async fn main() -> std::io::Result<()> {
             // Serve uploaded journal images (authenticated)
             .service(
                 web::scope("/uploads/journal")
-                    .wrap(JwtMiddleware::new(token_service.clone()))
+                    .wrap(JwtMiddleware::siwe_only(token_service.clone()))
                     .service(actix_files::Files::new("", "./uploads/journal")),
             )
     })

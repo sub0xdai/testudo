@@ -77,17 +77,14 @@ pub async fn create_signal(
 ) -> HttpResponse {
     let input = body.into_inner();
 
-    // AUTH-03: Enforce agent key permission via policy engine.
-    // SIWE users always pass. Symbol is checked now; exchange/risk/position
-    // checks are deferred until the account and position size are resolved.
-    if let Err(e) = user.authorize(Action::Trade, &ActionContext {
-        symbol: Some(&input.symbol),
-        ..Default::default()
-    }) {
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "code": "insufficient_permissions",
-            "message": format!("{:?}", e),
-        }));
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&input.symbol),
+            ..Default::default()
+        },
+    ) {
+        return resp;
     }
 
     // AGENT-01: Per-user rate limit check (before idempotency — reject
@@ -115,9 +112,8 @@ pub async fn create_signal(
         bucket.push(now);
     }
 
-    // CP-4: Idempotency check — if a key is provided and already processed, return 409.
     if let Some(ref idem_key) = input.idempotency_key {
-        let key_str = idem_key.to_string();
+        let key_str = format!("{}:{}", user.user_id, idem_key);
         if let Some(cached) = app_state.signal_idempotency.get(&key_str) {
             return HttpResponse::Conflict().json(cached.clone());
         }
@@ -191,7 +187,8 @@ pub async fn create_signal(
         let result = SignalResult::rejected(reason, code, input.execution_mode);
         if let Some(ref idem_key) = input.idempotency_key {
             if let Ok(cached) = serde_json::to_value(&result) {
-                app_state.signal_idempotency.insert(idem_key.to_string(), cached);
+                let key_str = format!("{}:{}", user.user_id, idem_key);
+                app_state.signal_idempotency.insert(key_str, cached);
             }
         }
         return HttpResponse::build(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY)
@@ -210,9 +207,24 @@ pub async fn create_signal(
     let warnings: Vec<String> = decision_result
         .warnings.iter().map(|w| w.to_string()).collect();
 
+    let risk_amount = input
+        .stop_loss
+        .map(|sl| (input.entry_price - sl).abs() * position_size);
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&input.symbol),
+            risk_amount,
+            open_position_count: Some(account_state.open_position_count),
+            ..Default::default()
+        },
+    ) {
+        return resp;
+    }
+
     if is_live {
         return execute_live(
-            user.user_id, input, position_size, sizing_method, warnings, app_state,
+            &user, input, position_size, sizing_method, warnings, app_state,
         ).await;
     }
 
@@ -272,13 +284,14 @@ async fn execute_shadow(
 }
 
 async fn execute_live(
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     input: SignalInput,
     position_size: Decimal,
     sizing_method: SizingMethod,
     warnings: Vec<String>,
     state: web::Data<crate::types::app::AppState>,
 ) -> HttpResponse {
+    let user_id = user.user_id;
     let account_id = match input.exchange_account_id {
         Some(id) => id,
         None => {
@@ -312,6 +325,16 @@ async fn execute_live(
     };
 
     let exchange_name = account.exchange_name.clone();
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&input.symbol),
+            exchange: Some(&exchange_name),
+            ..Default::default()
+        },
+    ) {
+        return resp;
+    }
     let routing = classify_exchange(&exchange_name);
 
     match routing {

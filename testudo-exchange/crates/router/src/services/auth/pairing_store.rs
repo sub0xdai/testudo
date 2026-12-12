@@ -37,11 +37,24 @@ impl PairingStore {
     /// Triggers cleanup of expired entries.
     pub fn generate(&self, user_id: Uuid) -> String {
         self.cleanup();
+        self.codes.retain(|_, (uid, _)| *uid != user_id);
 
         let mut rng = rand::thread_rng();
-        let code: String = (0..CODE_LENGTH)
-            .map(|_| rng.gen_range(0..10u8).to_string())
-            .collect();
+        let mut code = String::new();
+        for _ in 0..16 {
+            let candidate: String = (0..CODE_LENGTH)
+                .map(|_| rng.gen_range(0..10u8).to_string())
+                .collect();
+            if !self.codes.contains_key(&candidate) {
+                code = candidate;
+                break;
+            }
+        }
+        if code.is_empty() {
+            code = (0..CODE_LENGTH)
+                .map(|_| rng.gen_range(0..10u8).to_string())
+                .collect();
+        }
 
         self.codes.insert(code.clone(), (user_id, Instant::now()));
         code

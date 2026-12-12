@@ -34,16 +34,18 @@ struct EventsResponse {
 /// User-scoped: uses dual auth (JWT or X-User-Id).
 pub async fn get_trade_events(
     req: HttpRequest,
+    user: crate::middleware::AuthenticatedUser,
     path: web::Path<Uuid>,
     trade_state: web::Data<TradeManagementState>,
 ) -> HttpResponse {
+    if let Err(resp) = user.authorize_or_403(
+        crate::policy::Action::AccountRead,
+        &crate::policy::ActionContext::default(),
+    ) {
+        return resp;
+    }
     let group_id = path.into_inner();
-
-    // Extract user_id using the same dual-auth pattern as trade management routes.
-    let user_id = match extract_user_id_from_request(&req, &trade_state).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let user_id = user.user_id;
 
     // Verify the trade group belongs to this user via the engine
     let group = trade_state.engine_handle.get_trade_group(group_id).await;
@@ -105,46 +107,4 @@ pub async fn get_trade_events(
         .collect();
 
     HttpResponse::Ok().json(EventsResponse { events })
-}
-
-/// Extract user ID from request using the dual-auth pattern.
-/// Tries JWT Bearer token first, falls back to X-User-Id header.
-async fn extract_user_id_from_request(
-    req: &HttpRequest,
-    state: &TradeManagementState,
-) -> Result<Uuid, HttpResponse> {
-    // Try JWT Bearer token first
-    if let Some(auth_header) = req.headers().get("Authorization") {
-        if let Ok(auth_str) = auth_header.to_str() {
-            if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                if let Some(ref token_service) = state.token_service {
-                    match token_service.verify_access_token(token) {
-                        Ok(claims) => {
-                            if let Ok(user_id) = Uuid::parse_str(&claims.sub) {
-                                return Ok(user_id);
-                            }
-                        }
-                        Err(_) => {
-                            return Err(HttpResponse::Unauthorized().json(serde_json::json!({
-                                "error": "Invalid or expired token"
-                            })));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fall back to X-User-Id header
-    match req.headers().get("X-User-Id") {
-        Some(value) => match value.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) {
-            Some(id) => Ok(id),
-            None => Err(HttpResponse::BadRequest().json(serde_json::json!({
-                "error": "Invalid user ID format"
-            }))),
-        },
-        None => Err(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": "X-User-Id header or Authorization Bearer token required"
-        }))),
-    }
 }

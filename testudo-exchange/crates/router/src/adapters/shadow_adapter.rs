@@ -58,6 +58,54 @@ impl ShadowEngineAdapter {
         Self { engine }
     }
 
+    pub async fn cancel_order_for_user(
+        &self,
+        authenticated_user_id: Uuid,
+        order_id: &str,
+    ) -> Result<(), RoutingError> {
+        let order_uuid = Uuid::parse_str(order_id)
+            .map_err(|e| RoutingError::ExchangeError(format!("Invalid order ID: {}", e).into()))?;
+
+        let order = self.engine.get_order(order_uuid).await.ok_or_else(|| {
+            RoutingError::ExchangeNotFound(format!("Order {} not found", order_id))
+        })?;
+        if order.user_id != authenticated_user_id {
+            return Err(RoutingError::ExchangeNotFound(format!(
+                "Order {} not found",
+                order_id
+            )));
+        }
+
+        match self.engine.cancel_order(authenticated_user_id, order_uuid).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::error!("ShadowEngine cancel_order failed: {}", e);
+                Err(RoutingError::ExchangeError(e.to_string().into()))
+            }
+        }
+    }
+
+    pub async fn get_order_status_for_user(
+        &self,
+        authenticated_user_id: Uuid,
+        order_id: &str,
+    ) -> Result<OrderResponse, RoutingError> {
+        let order_uuid = Uuid::parse_str(order_id)
+            .map_err(|e| RoutingError::ExchangeError(format!("Invalid order ID: {}", e).into()))?;
+
+        let order = self.engine.get_order(order_uuid).await.ok_or_else(|| {
+            RoutingError::ExchangeNotFound(format!("Order {} not found", order_id))
+        })?;
+        if order.user_id != authenticated_user_id {
+            return Err(RoutingError::ExchangeNotFound(format!(
+                "Order {} not found",
+                order_id
+            )));
+        }
+
+        Ok(self.convert_response(&order))
+    }
+
     /// Convert StandardOrder to ShadowOrder.
     ///
     /// # Type Conversion Reference (from PROMPT.md)

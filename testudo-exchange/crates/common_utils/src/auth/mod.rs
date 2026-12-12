@@ -10,12 +10,14 @@ use uuid::Uuid;
 /// JWT token claims structure — wallet-primary (AUTH-02)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenClaims {
-    pub sub: String,            // user_id (UUID as string)
-    pub wallet_address: String, // 0x-prefixed Ethereum address
-    pub exp: i64,               // expiration timestamp
-    pub iat: i64,               // issued at timestamp
-    pub iss: String,            // token issuer URL (SEC-01)
+    pub sub: String,
+    pub wallet_address: String,
+    pub exp: i64,
+    pub iat: i64,
+    pub iss: String,
     pub token_type: TokenType,
+    #[serde(default)]
+    pub jti: Option<String>,
 }
 
 /// Token type enumeration
@@ -26,11 +28,21 @@ pub enum TokenType {
 }
 
 /// Authentication tokens pair
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthTokens {
     pub access_token: String,
     pub refresh_token: String,
-    pub expires_in: i64, // seconds until access token expires
+    pub expires_in: i64,
+}
+
+impl std::fmt::Debug for AuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// Token lifetimes (AUTH-02 FR-5)
@@ -92,6 +104,7 @@ impl JwtTokenService {
             iat: now.timestamp(),
             iss: issuer,
             token_type,
+            jti: Some(Uuid::new_v4().to_string()),
         };
 
         let header = Header::default();

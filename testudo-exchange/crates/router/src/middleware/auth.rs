@@ -86,14 +86,23 @@ impl RateLimiter {
 pub struct JwtMiddleware {
     token_service: Arc<dyn TokenService>,
     rate_limiter: Arc<RateLimiter>,
+    allow_agent_key: bool,
 }
 
 impl JwtMiddleware {
     pub fn new(token_service: Arc<dyn TokenService>) -> Self {
         Self {
             token_service,
-            // Default: 10 attempts per 15 minutes
             rate_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
+            allow_agent_key: true,
+        }
+    }
+
+    pub fn siwe_only(token_service: Arc<dyn TokenService>) -> Self {
+        Self {
+            token_service,
+            rate_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
+            allow_agent_key: false,
         }
     }
 
@@ -105,6 +114,7 @@ impl JwtMiddleware {
         Self {
             token_service,
             rate_limiter: Arc::new(RateLimiter::new(max_attempts, time_window)),
+            allow_agent_key: true,
         }
     }
 }
@@ -126,6 +136,7 @@ where
             service: Rc::new(service),
             token_service: self.token_service.clone(),
             rate_limiter: self.rate_limiter.clone(),
+            allow_agent_key: self.allow_agent_key,
         }))
     }
 }
@@ -134,6 +145,35 @@ pub struct JwtMiddlewareService<S> {
     service: Rc<S>,
     token_service: Arc<dyn TokenService>,
     rate_limiter: Arc<RateLimiter>,
+    allow_agent_key: bool,
+}
+
+fn apply_security_headers(res: &mut ServiceResponse<BoxBody>) {
+    let headers = res.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self'; script-src 'self'; object-src 'none'"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-xss-protection"),
+        HeaderValue::from_static("1; mode=block"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("strict-transport-security"),
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
 }
 
 /// Helper to create error response.
@@ -181,19 +221,27 @@ where
         let service = self.service.clone();
         let token_service = self.token_service.clone();
         let rate_limiter = self.rate_limiter.clone();
+        let allow_agent_key = self.allow_agent_key;
 
         Box::pin(async move {
-            // Extract client IP for rate limiting
             let client_ip = req
                 .connection_info()
-                .peer_addr()
-                .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
-                .map(|addr| addr.ip())
+                .realip_remote_addr()
+                .and_then(|addr| {
+                    addr.parse::<std::net::SocketAddr>()
+                        .map(|sa| sa.ip())
+                        .or_else(|_| addr.parse::<IpAddr>())
+                        .ok()
+                })
                 .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
 
-            // Check rate limit
             if !rate_limiter.is_allowed(client_ip) {
                 rate_limiter.record_attempt(client_ip);
+                tracing::warn!(
+                    client_ip = %client_ip,
+                    path = %req.path(),
+                    "Auth middleware rate limit exceeded"
+                );
                 return Ok(error_response(
                     req,
                     actix_web::http::StatusCode::TOO_MANY_REQUESTS,
@@ -201,50 +249,22 @@ where
                 ));
             }
 
-            // AUTH-02 FR-14: Dual token extraction (Bearer + cookie)
             if let Some(token) = extract_token(&req) {
                 match token_service.verify_access_token(&token) {
                     Ok(claims) => {
-                        // Insert claims into request extensions
                         req.extensions_mut().insert(claims);
-
-                        // Call the service and add security headers
                         let res = service.call(req).await?;
                         let mut res = res.map_body(|_, body| BoxBody::new(body));
-                        let headers = res.headers_mut();
-
-                        headers.insert(
-                            HeaderName::from_static("x-frame-options"),
-                            HeaderValue::from_static("DENY"),
-                        );
-                        headers.insert(
-                            HeaderName::from_static("content-security-policy"),
-                            HeaderValue::from_static(
-                                "default-src 'self'; script-src 'self'; object-src 'none'",
-                            ),
-                        );
-                        headers.insert(
-                            HeaderName::from_static("x-content-type-options"),
-                            HeaderValue::from_static("nosniff"),
-                        );
-                        headers.insert(
-                            HeaderName::from_static("x-xss-protection"),
-                            HeaderValue::from_static("1; mode=block"),
-                        );
-                        headers.insert(
-                            HeaderName::from_static("referrer-policy"),
-                            HeaderValue::from_static("strict-origin-when-cross-origin"),
-                        );
-                        headers.insert(
-                            HeaderName::from_static("strict-transport-security"),
-                            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-                        );
-
+                        apply_security_headers(&mut res);
                         return Ok(res);
                     }
                     Err(_) => {
-                        // Invalid token provided — this IS a brute-force signal
                         rate_limiter.record_attempt(client_ip);
+                        tracing::warn!(
+                            client_ip = %client_ip,
+                            path = %req.path(),
+                            "Invalid JWT access token"
+                        );
                         return Ok(error_response(
                             req,
                             actix_web::http::StatusCode::UNAUTHORIZED,
@@ -254,19 +274,37 @@ where
                 }
             }
 
-            // No Bearer token — try X-Agent-Key header (AGENT-07)
             if let Some(agent_key_header) = req.headers().get("x-agent-key") {
+                if !allow_agent_key {
+                    tracing::warn!(
+                        client_ip = %client_ip,
+                        path = %req.path(),
+                        "Agent key rejected on SIWE-only route"
+                    );
+                    return Ok(error_response(
+                        req,
+                        actix_web::http::StatusCode::FORBIDDEN,
+                        "Wallet session authentication required",
+                    ));
+                }
                 if let Ok(key_str) = agent_key_header.to_str() {
-                    if let Some(state) = req.app_data::<web::Data<crate::types::app::AppState>>()
-                    {
+                    if let Some(state) = req.app_data::<web::Data<crate::types::app::AppState>>() {
                         let pool = state.pool.clone();
                         match agent_key::resolve_agent_key(&pool, key_str).await {
                             Ok(Some(claims)) => {
                                 req.extensions_mut().insert(claims);
                                 let res = service.call(req).await?;
-                                return Ok(res.map_body(|_, body| BoxBody::new(body)));
+                                let mut res = res.map_body(|_, body| BoxBody::new(body));
+                                apply_security_headers(&mut res);
+                                return Ok(res);
                             }
                             Ok(None) => {
+                                rate_limiter.record_attempt(client_ip);
+                                tracing::warn!(
+                                    client_ip = %client_ip,
+                                    path = %req.path(),
+                                    "Invalid or expired agent key"
+                                );
                                 return Ok(error_response(
                                     req,
                                     actix_web::http::StatusCode::UNAUTHORIZED,
@@ -286,9 +324,6 @@ where
                 }
             }
 
-            // No token provided — legitimate "not logged in" state.
-            // Do NOT rate-limit: /auth/me probes on page load are expected
-            // when no session exists. Only invalid tokens count as attempts.
             Ok(error_response(
                 req,
                 actix_web::http::StatusCode::UNAUTHORIZED,
@@ -334,12 +369,48 @@ impl AuthenticatedUser {
         }
     }
 
-    /// The agent key ID if authenticated via agent key, None for SIWE.
     pub fn agent_key_id(&self) -> Option<uuid::Uuid> {
         match &self.auth_method {
             AuthMethod::AgentKey { key_id, .. } => Some(*key_id),
             AuthMethod::Siwe => None,
         }
+    }
+
+    pub fn require_siwe(&self) -> Result<(), HttpResponse> {
+        match &self.auth_method {
+            AuthMethod::Siwe => Ok(()),
+            AuthMethod::AgentKey { key_id, .. } => {
+                tracing::warn!(
+                    user_id = %self.user_id,
+                    agent_key_id = %key_id,
+                    "Agent key rejected on SIWE-only endpoint"
+                );
+                Err(HttpResponse::Forbidden().json(serde_json::json!({
+                    "code": "forbidden",
+                    "message": "Wallet session authentication required",
+                })))
+            }
+        }
+    }
+
+    pub fn authorize_or_403(
+        &self,
+        action: Action,
+        ctx: &ActionContext,
+    ) -> Result<(), HttpResponse> {
+        self.authorize(action, ctx).map_err(|e| {
+            tracing::warn!(
+                user_id = %self.user_id,
+                agent_key_id = ?self.agent_key_id(),
+                action = ?action,
+                reason = ?e,
+                "Authorization denied"
+            );
+            HttpResponse::Forbidden().json(serde_json::json!({
+                "code": "insufficient_permissions",
+                "message": format!("{:?}", e),
+            }))
+        })
     }
 }
 
@@ -446,6 +517,7 @@ mod tests {
             iat: Utc::now().timestamp() as i64,
             iss: "https://api.testudo.vip".to_string(),
             token_type: TokenType::Access,
+            jti: None,
         }
     }
 

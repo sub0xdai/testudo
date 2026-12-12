@@ -10,6 +10,7 @@ use crate::{
     decision_loop::{DecisionInputBuilder, DecisionLoop, DecisionOrderSide, DecisionOrderType},
     log_route_action,
     middleware::AuthenticatedUser,
+    policy::{Action, ActionContext},
     types::{
         app::AppState,
         auth::ErrorResponse,
@@ -101,6 +102,15 @@ pub async fn execute_order(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let order_input = body.into_inner();
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&order_input.market),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
 
     let auth_ctx = AuthContext::new(user);
     let authorized_user_id = auth_ctx.authorize_user_id(&order_input.user_id)?;
@@ -308,6 +318,9 @@ pub async fn get_open_order(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let order_input = body.into_inner();
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return Ok(resp);
+    }
 
     let auth_ctx = AuthContext::new(user);
     let authorized_user_id = auth_ctx.authorize_user_id(&order_input.user_id)?;
@@ -317,7 +330,11 @@ pub async fn get_open_order(
 
     let status_result = app_state
         .execution_service
-        .get_order_status(&order_id.to_string(), execution_mode)
+        .get_order_status_for_user(
+            authorized_user_id.user_id(),
+            &order_id.to_string(),
+            execution_mode,
+        )
         .await;
 
     match status_result {
@@ -360,6 +377,15 @@ pub async fn cancel_order(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let order_input = body.into_inner();
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&order_input.market),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
 
     let user_id = Uuid::from_str(&order_input.user_id)
         .map_err(|_| actix_web::error::ErrorBadRequest("Invalid user ID format"))?;
@@ -375,7 +401,7 @@ pub async fn cancel_order(
 
     let cancel_result = app_state
         .execution_service
-        .cancel_order(&order_input.order_id, execution_mode)
+        .cancel_order_for_user(user.user_id, &order_input.order_id, execution_mode)
         .await;
 
     match cancel_result {
@@ -413,6 +439,9 @@ pub async fn get_open_orders(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let order_input = body.into_inner();
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return Ok(resp);
+    }
 
     let user_id = Uuid::from_str(&order_input.user_id)
         .map_err(|_| actix_web::error::ErrorBadRequest("Invalid user ID format"))?;
@@ -473,6 +502,15 @@ pub async fn cancel_all_orders(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let order_input = body.into_inner();
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&order_input.market),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
 
     let user_id = Uuid::from_str(&order_input.user_id)
         .map_err(|_| actix_web::error::ErrorBadRequest("Invalid user ID format"))?;

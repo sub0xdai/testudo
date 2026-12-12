@@ -697,10 +697,11 @@ pub async fn save_draft_notes(
     let group_id = path.into_inner();
     let pool = &app_state.pool;
 
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO journal_trade_drafts (trade_group_id, user_id, notes) \
          VALUES ($1, $2, $3) \
-         ON CONFLICT (trade_group_id) DO UPDATE SET notes = $3, updated_at = NOW()"
+         ON CONFLICT (trade_group_id) DO UPDATE SET notes = $3, updated_at = NOW() \
+         WHERE journal_trade_drafts.user_id = $2",
     )
     .bind(group_id)
     .bind(user.user_id)
@@ -711,6 +712,12 @@ pub async fn save_draft_notes(
         tracing::error!("Failed to save draft notes: {e}");
         actix_web::error::ErrorInternalServerError("Database error")
     })?;
+
+    if result.rows_affected() == 0 {
+        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "Access denied"
+        })));
+    }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "success": true })))
 }
@@ -834,7 +841,9 @@ pub async fn create_entry(
     }
 
     let entry = sqlx::query_as::<_, JournalEntry>(
-        "INSERT INTO journal_entries (user_id, trade_id, entry_date, title, body, entry_type) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+        "INSERT INTO journal_entries \
+         (user_id, trade_id, entry_date, title, body, entry_type, agent_key_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
     )
     .bind(user.user_id)
     .bind(body.trade_id)
@@ -842,6 +851,7 @@ pub async fn create_entry(
     .bind(body.title.trim())
     .bind(&body.body)
     .bind(entry_type)
+    .bind(user.agent_key_id())
     .fetch_one(pool)
     .await
     .map_err(|e| {

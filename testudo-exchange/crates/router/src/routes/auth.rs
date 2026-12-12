@@ -60,7 +60,7 @@ fn build_access_cookie(token: &str) -> Cookie<'static> {
     let mut cookie = Cookie::build("access_token", token.to_string())
         .http_only(true)
         .secure(true)
-        .same_site(SameSite::None)
+        .same_site(SameSite::Lax)
         .path("/api")
         .max_age(CookieDuration::seconds(900))
         .finish();
@@ -74,7 +74,7 @@ fn build_refresh_cookie(token: &str) -> Cookie<'static> {
     let mut cookie = Cookie::build("refresh_token", token.to_string())
         .http_only(true)
         .secure(true)
-        .same_site(SameSite::None)
+        .same_site(SameSite::Lax)
         .path("/api/v1/auth")
         .max_age(CookieDuration::seconds(604_800))
         .finish();
@@ -88,7 +88,7 @@ fn clear_access_cookie() -> Cookie<'static> {
     let mut cookie = Cookie::build("access_token", "")
         .http_only(true)
         .secure(true)
-        .same_site(SameSite::None)
+        .same_site(SameSite::Lax)
         .path("/api")
         .max_age(CookieDuration::ZERO)
         .finish();
@@ -102,7 +102,7 @@ fn clear_refresh_cookie() -> Cookie<'static> {
     let mut cookie = Cookie::build("refresh_token", "")
         .http_only(true)
         .secure(true)
-        .same_site(SameSite::None)
+        .same_site(SameSite::Lax)
         .path("/api/v1/auth")
         .max_age(CookieDuration::ZERO)
         .finish();
@@ -110,6 +110,18 @@ fn clear_refresh_cookie() -> Cookie<'static> {
         cookie.set_domain(domain);
     }
     cookie
+}
+
+fn parse_client_ip(req: &HttpRequest) -> std::net::IpAddr {
+    req.connection_info()
+        .realip_remote_addr()
+        .and_then(|addr| {
+            addr.parse::<std::net::SocketAddr>()
+                .map(|sa| sa.ip())
+                .or_else(|_| addr.parse::<std::net::IpAddr>())
+                .ok()
+        })
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
 fn extract_client_ip(req: &HttpRequest) -> Option<String> {
@@ -199,36 +211,46 @@ pub async fn verify_siwe(
     body: web::Json<SiweRequest>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    // 1. Parse EIP-4361 message
+    let client_ip = parse_client_ip(&req);
     let parsed = match parse_siwe_message(&body.message) {
         Ok(p) => p,
-        Err(e) => return Ok(auth_error_to_response(e)),
+        Err(e) => {
+            tracing::warn!(client_ip = %client_ip, error = %e, "SIWE login failed: parse");
+            return Ok(auth_error_to_response(e));
+        }
     };
 
-    // 2. Validate nonce (consume = one-time use)
     let nonce_valid = nonce_store.consume(&parsed.nonce);
 
-    // 3. Validate domain, version, expiration
     let expected_domain =
         std::env::var("SIWE_DOMAIN").unwrap_or_else(|_| "localhost:3001".to_string());
     if let Err(e) = validate_siwe_message(&parsed, &expected_domain, nonce_valid) {
+        tracing::warn!(client_ip = %client_ip, error = %e, "SIWE login failed: validation");
         return Ok(auth_error_to_response(e));
     }
 
-    // 4. Recover signer and verify address match
     let recovered = match verify_siwe_signature(&body.message, &body.signature) {
         Ok(addr) => addr,
-        Err(e) => return Ok(auth_error_to_response(e)),
+        Err(e) => {
+            tracing::warn!(client_ip = %client_ip, error = %e, "SIWE login failed: signature");
+            return Ok(auth_error_to_response(e));
+        }
     };
 
-    // 5. Find or create user
     let wallet_str = format!("{recovered}").to_lowercase();
     let user = match user_repo.find_or_create_by_wallet(&wallet_str).await {
         Ok(u) => u,
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 6. Generate tokens + session
+    if !user.is_active {
+        tracing::warn!(user_id = %user.id, client_ip = %client_ip, "SIWE login blocked: inactive");
+        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
+            "account_disabled",
+            "Account is disabled",
+        )));
+    }
+
     let (access, refresh) = match create_session_tokens(
         &app_state,
         &session_repo,
@@ -242,7 +264,8 @@ pub async fn verify_siwe(
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 7. Set HttpOnly cookies, return user info (NOT tokens)
+    tracing::info!(user_id = %user.id, client_ip = %client_ip, method = "siwe", "Login succeeded");
+
     Ok(HttpResponse::Ok()
         .cookie(build_access_cookie(&access))
         .cookie(build_refresh_cookie(&refresh))
@@ -263,47 +286,54 @@ pub async fn verify_siws(
     body: web::Json<VerifySiwsRequest>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    // 1. Parse SIWS message
+    let client_ip = parse_client_ip(&req);
     let parsed = match parse_siws_message(&body.message) {
         Ok(p) => p,
-        Err(e) => return Ok(auth_error_to_response(e)),
+        Err(e) => {
+            tracing::warn!(client_ip = %client_ip, error = %e, "SIWS login failed: parse");
+            return Ok(auth_error_to_response(e));
+        }
     };
 
-    // 2. Validate nonce (consume = one-time use)
     let nonce_valid = nonce_store.consume(&parsed.nonce);
 
-    // 3. Validate domain and expiration (same SIWE_DOMAIN env var — it's the app domain)
     let expected_domain =
         std::env::var("SIWE_DOMAIN").unwrap_or_else(|_| "localhost:3001".to_string());
     if let Err(e) = validate_siws_message(&parsed, &expected_domain, nonce_valid) {
+        tracing::warn!(client_ip = %client_ip, error = %e, "SIWS login failed: validation");
         return Ok(auth_error_to_response(e));
     }
 
-    // 4. Verify Ed25519 signature
     if let Err(e) = verify_siws_signature(&body.message, &body.signature, &body.address) {
+        tracing::warn!(client_ip = %client_ip, error = %e, "SIWS login failed: signature");
         return Ok(auth_error_to_response(e));
     }
 
-    // 5. Ensure claimed address matches message address
     if parsed.address != body.address {
+        tracing::warn!(client_ip = %client_ip, "SIWS login failed: address mismatch");
         return Ok(auth_error_to_response(AuthError::Unauthorized(
             "address mismatch: body address does not match message address".to_string(),
         )));
     }
 
-    // 6. Normalize wallet address
     let wallet = match normalize_wallet_address(&body.address) {
         Ok(w) => w,
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 7. Find or create user
     let user = match user_repo.find_or_create_by_wallet(&wallet).await {
         Ok(u) => u,
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 8. Generate tokens + session
+    if !user.is_active {
+        tracing::warn!(user_id = %user.id, client_ip = %client_ip, "SIWS login blocked: inactive");
+        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
+            "account_disabled",
+            "Account is disabled",
+        )));
+    }
+
     let (access, refresh) = match create_session_tokens(
         &app_state,
         &session_repo,
@@ -317,7 +347,8 @@ pub async fn verify_siws(
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 9. Set HttpOnly cookies, return user info (identical to SIWE)
+    tracing::info!(user_id = %user.id, client_ip = %client_ip, method = "siws", "Login succeeded");
+
     Ok(HttpResponse::Ok()
         .cookie(build_access_cookie(&access))
         .cookie(build_refresh_cookie(&refresh))
@@ -333,9 +364,9 @@ pub async fn verify_siws(
 pub async fn refresh(
     app_state: web::Data<AppState>,
     session_repo: web::Data<SessionRepository>,
+    user_repo: web::Data<PostgresUserRepository>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    // Read refresh token from cookie
     let refresh_token = match req.cookie("refresh_token") {
         Some(c) => c.value().to_string(),
         None => {
@@ -344,90 +375,108 @@ pub async fn refresh(
         }
     };
 
-    match rotate_refresh(
-        &app_state,
-        &session_repo,
-        &refresh_token,
-        &req,
-    )
-    .await
-    {
-        Ok((access, new_refresh, _user_response)) => Ok(HttpResponse::Ok()
+    match rotate_refresh(&app_state, &session_repo, &user_repo, &refresh_token, &req).await {
+        Ok((access, new_refresh, user_response)) => Ok(HttpResponse::Ok()
             .cookie(build_access_cookie(&access))
             .cookie(build_refresh_cookie(&new_refresh))
-            .json(serde_json::json!({ "user": _user_response }))),
+            .json(serde_json::json!({ "user": user_response }))),
         Err(e) => Ok(auth_error_to_response(e)),
     }
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/v1/auth/extension-refresh  (JSON body for extension)
-// ---------------------------------------------------------------------------
-
 pub async fn extension_refresh(
     app_state: web::Data<AppState>,
     session_repo: web::Data<SessionRepository>,
+    user_repo: web::Data<PostgresUserRepository>,
     body: web::Json<ExtensionRefreshRequest>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
     match rotate_refresh(
         &app_state,
         &session_repo,
+        &user_repo,
         &body.refresh_token,
         &req,
     )
     .await
     {
-        Ok((access, new_refresh, _user_response)) => Ok(HttpResponse::Ok().json(
+        Ok((access, new_refresh, user_response)) => Ok(HttpResponse::Ok().json(
             serde_json::json!({
                 "tokens": {
                     "access_token": access,
                     "refresh_token": new_refresh,
                     "expires_in": 900
                 },
-                "user": _user_response
+                "user": user_response
             }),
         )),
         Err(e) => Ok(auth_error_to_response(e)),
     }
 }
 
-/// Shared refresh rotation logic — validates old token, revokes session, issues new tokens.
 async fn rotate_refresh(
     app_state: &AppState,
     session_repo: &SessionRepository,
+    user_repo: &PostgresUserRepository,
     refresh_token: &str,
     req: &HttpRequest,
 ) -> Result<(String, String, UserResponse), AuthError> {
-    // 1. Verify JWT signature + type
+    let client_ip = parse_client_ip(req);
     let claims = app_state.token_service.verify_refresh_token(refresh_token)?;
 
-    // 2. Look up session by hash
     let token_hash = hash_token(refresh_token);
     let session = session_repo
         .find_by_token_hash(&token_hash)
         .await?
-        .ok_or(AuthError::Unauthorized(
-            "session not found".to_string(),
-        ))?;
+        .ok_or_else(|| {
+            tracing::warn!(client_ip = %client_ip, "Refresh failed: session not found");
+            AuthError::Unauthorized("session not found".to_string())
+        })?;
 
-    // 3. Reject if revoked or expired
     if session.is_revoked {
+        tracing::warn!(
+            user_id = %session.user_id,
+            session_id = %session.id,
+            client_ip = %client_ip,
+            "Revoked refresh token reused; revoking all user sessions"
+        );
+        let _ = session_repo.revoke_all_for_user(session.user_id).await;
         return Err(AuthError::SessionRevoked);
     }
     if session.expires_at < chrono::Utc::now() {
         return Err(AuthError::TokenExpired);
     }
 
-    // 4. Revoke old session
-    session_repo.revoke_session(session.id).await?;
-
-    // 5. Generate new token pair + new session
     let user_id = uuid::Uuid::parse_str(&claims.sub)
         .map_err(|_| AuthError::Unauthorized("invalid user_id in token".to_string()))?;
+
+    let user = user_repo
+        .find_by_id(&user_id)
+        .await?
+        .ok_or_else(|| AuthError::Unauthorized("user not found".to_string()))?;
+    if !user.is_active {
+        tracing::warn!(user_id = %user_id, client_ip = %client_ip, "Refresh blocked: inactive user");
+        let _ = session_repo.revoke_all_for_user(user_id).await;
+        return Err(AuthError::Unauthorized("account disabled".to_string()));
+    }
+
+    let revoked = session_repo.revoke_session_atomic(session.id).await?;
+    if !revoked {
+        tracing::warn!(
+            user_id = %session.user_id,
+            session_id = %session.id,
+            client_ip = %client_ip,
+            "Concurrent refresh race detected; revoking all user sessions"
+        );
+        let _ = session_repo.revoke_all_for_user(session.user_id).await;
+        return Err(AuthError::SessionRevoked);
+    }
+
     let (access, new_refresh) =
         create_session_tokens(app_state, session_repo, &user_id, &claims.wallet_address, req)
             .await?;
+
+    tracing::info!(user_id = %user_id, client_ip = %client_ip, "Session refresh succeeded");
 
     let user_response = UserResponse {
         id: user_id,
@@ -437,30 +486,35 @@ async fn rotate_refresh(
     Ok((access, new_refresh, user_response))
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/v1/auth/logout  (authenticated)
-// ---------------------------------------------------------------------------
-
 pub async fn logout(
+    user: AuthenticatedUser,
     session_repo: web::Data<SessionRepository>,
     req: HttpRequest,
     body: Option<web::Json<ExtensionRefreshRequest>>,
 ) -> Result<HttpResponse> {
-    // Path 1: Web/journal — revoke session via refresh cookie
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
+
     if let Some(refresh_cookie) = req.cookie("refresh_token") {
         let token_hash = hash_token(refresh_cookie.value());
         if let Ok(Some(session)) = session_repo.find_by_token_hash(&token_hash).await {
-            let _ = session_repo.revoke_session(session.id).await;
+            let _ = session_repo
+                .revoke_session_for_user(session.id, user.user_id)
+                .await;
         }
     }
 
-    // Path 2: Extension — revoke session via refresh token in JSON body
     if let Some(body) = body {
         let token_hash = hash_token(&body.refresh_token);
         if let Ok(Some(session)) = session_repo.find_by_token_hash(&token_hash).await {
-            let _ = session_repo.revoke_session(session.id).await;
+            let _ = session_repo
+                .revoke_session_for_user(session.id, user.user_id)
+                .await;
         }
     }
+
+    tracing::info!(user_id = %user.user_id, "User logged out");
 
     Ok(HttpResponse::Ok()
         .cookie(clear_access_cookie())
@@ -468,18 +522,19 @@ pub async fn logout(
         .json(serde_json::json!({ "message": "Logged out" })))
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/v1/auth/revoke-all  (authenticated)
-// ---------------------------------------------------------------------------
-
 pub async fn revoke_all(
     user: AuthenticatedUser,
     session_repo: web::Data<SessionRepository>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let revoked = match session_repo.revoke_all_for_user(user.user_id).await {
         Ok(n) => n,
         Err(e) => return Ok(auth_error_to_response(e)),
     };
+
+    tracing::info!(user_id = %user.user_id, revoked_count = revoked, "All sessions revoked");
 
     Ok(HttpResponse::Ok()
         .cookie(clear_access_cookie())
@@ -490,11 +545,10 @@ pub async fn revoke_all(
         })))
 }
 
-// ---------------------------------------------------------------------------
-// GET /api/v1/auth/me  (authenticated)
-// ---------------------------------------------------------------------------
-
 pub async fn me(user: AuthenticatedUser) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "user": {
             "id": user.user_id,
@@ -503,33 +557,28 @@ pub async fn me(user: AuthenticatedUser) -> Result<HttpResponse> {
     })))
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/v1/auth/pair-extension  (authenticated — web generates code)
-// ---------------------------------------------------------------------------
-
 pub async fn pair_extension(
     user: AuthenticatedUser,
     pairing_store: web::Data<PairingStore>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let code = pairing_store.generate(user.user_id);
+    tracing::info!(user_id = %user.user_id, "Extension pairing code generated");
     Ok(HttpResponse::Ok().json(serde_json::json!({ "code": code })))
 }
-
-// ---------------------------------------------------------------------------
-// GET /api/v1/auth/pair-status  (authenticated — web polls for completion)
-// ---------------------------------------------------------------------------
 
 pub async fn pair_status(
     user: AuthenticatedUser,
     pairing_store: web::Data<PairingStore>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let paired = pairing_store.check_paired(&user.user_id);
     Ok(HttpResponse::Ok().json(serde_json::json!({ "paired": paired })))
 }
-
-// ---------------------------------------------------------------------------
-// POST /api/v1/auth/extension-pair  (unauthenticated — extension sends code)
-// ---------------------------------------------------------------------------
 
 pub async fn extension_pair(
     app_state: web::Data<AppState>,
@@ -540,13 +589,10 @@ pub async fn extension_pair(
     body: web::Json<PairRequest>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    // Rate limit: 5 attempts per minute per IP to prevent brute-force on 6-digit codes
-    let ip = req
-        .connection_info()
-        .peer_addr()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let ip = parse_client_ip(&req);
     if !pair_rate_limiter.is_allowed(ip) {
+        pair_rate_limiter.record_attempt(ip);
+        tracing::warn!(client_ip = %ip, "Extension pairing rate limit exceeded");
         return Ok(
             HttpResponse::TooManyRequests().json(ErrorResponse::new(
                 "rate_limited",
@@ -554,31 +600,38 @@ pub async fn extension_pair(
             )),
         );
     }
+    pair_rate_limiter.record_attempt(ip);
 
-    // 1. Consume pairing code (one-time use)
     let user_id = match pairing_store.take(&body.code) {
         Some(id) => id,
         None => {
+            tracing::warn!(client_ip = %ip, "Extension pairing failed: invalid or expired code");
             return Ok(HttpResponse::Unauthorized().json(ErrorResponse::new(
                 "unauthorized",
                 "Invalid or expired pairing code",
-            )))
+            )));
         }
     };
 
-    // 2. Look up user
     let user = match user_repo.find_by_id(&user_id).await {
         Ok(Some(u)) => u,
         Ok(None) => {
             return Ok(HttpResponse::Unauthorized().json(ErrorResponse::new(
                 "unauthorized",
                 "User not found",
-            )))
+            )));
         }
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 3. Generate tokens + session
+    if !user.is_active {
+        tracing::warn!(user_id = %user.id, client_ip = %ip, "Extension pairing blocked: inactive");
+        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
+            "account_disabled",
+            "Account is disabled",
+        )));
+    }
+
     let (access, refresh) = match create_session_tokens(
         &app_state,
         &session_repo,
@@ -592,7 +645,8 @@ pub async fn extension_pair(
         Err(e) => return Ok(auth_error_to_response(e)),
     };
 
-    // 4. JSON body (not cookies) — extension stores in chrome.storage.session
+    tracing::info!(user_id = %user.id, client_ip = %ip, "Extension pairing succeeded");
+
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "tokens": {
             "access_token": access,
@@ -709,7 +763,7 @@ mod tests {
         assert_eq!(cookie.value(), "test_token");
         assert!(cookie.http_only().unwrap_or(false));
         assert!(cookie.secure().unwrap_or(false));
-        assert_eq!(cookie.same_site(), Some(SameSite::None));
+        assert_eq!(cookie.same_site(), Some(SameSite::Lax));
         assert_eq!(cookie.path(), Some("/api"));
         assert_eq!(cookie.max_age(), Some(CookieDuration::seconds(900)));
     }
@@ -721,7 +775,7 @@ mod tests {
         assert_eq!(cookie.value(), "test_refresh");
         assert!(cookie.http_only().unwrap_or(false));
         assert!(cookie.secure().unwrap_or(false));
-        assert_eq!(cookie.same_site(), Some(SameSite::None));
+        assert_eq!(cookie.same_site(), Some(SameSite::Lax));
         assert_eq!(cookie.path(), Some("/api/v1/auth"));
         assert_eq!(cookie.max_age(), Some(CookieDuration::seconds(604_800)));
     }

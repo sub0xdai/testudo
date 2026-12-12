@@ -117,6 +117,36 @@ impl SessionRepository {
         Ok(())
     }
 
+    pub async fn revoke_session_atomic(&self, session_id: Uuid) -> Result<bool, AuthError> {
+        let result = sqlx::query(
+            "UPDATE user_sessions SET is_revoked = TRUE WHERE id = $1 AND is_revoked = FALSE",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::RepositoryError(e.to_string()))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn revoke_session_for_user(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, AuthError> {
+        let result = sqlx::query(
+            "UPDATE user_sessions SET is_revoked = TRUE \
+             WHERE id = $1 AND user_id = $2 AND is_revoked = FALSE",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::RepositoryError(e.to_string()))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Revoke all sessions for a user. Returns the number of sessions revoked.
     pub async fn revoke_all_for_user(&self, user_id: Uuid) -> Result<u64, AuthError> {
         let result = sqlx::query(

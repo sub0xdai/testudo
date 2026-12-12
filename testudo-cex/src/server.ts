@@ -7,7 +7,7 @@ import { WebSocketServer } from "ws";
 import { ExchangeGateway } from "./gateway";
 import { createHandlers } from "./handlers";
 import { setupFillStreaming } from "./ws-fills";
-import { pskGuard } from "./middleware/psk";
+import { isPskConfigured, isValidPsk, pskGuard } from "./middleware/psk";
 
 // Prevent process crash on unhandled errors from safe-cex internals
 process.on("unhandledRejection", (reason: any) => {
@@ -43,9 +43,30 @@ app.post("/leverage", handlers.handleLeverage);
 
 const PORT = process.env.PORT || 3100;
 const server = createServer(app);
-const wss = new WebSocketServer({ server, path: "/ws/orders" });
+const wss = new WebSocketServer({ noServer: true });
 
-// CEX-05: Wire fill streaming — subscribe, fill forwarding, cancellation detection
+server.on("upgrade", (request, socket, head) => {
+  const pathname = (request.url || "").split("?")[0];
+  if (pathname !== "/ws/orders") {
+    socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (!isPskConfigured()) {
+    socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (!isValidPsk(request.headers["x-internal-secret"])) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit("connection", ws, request);
+  });
+});
+
 setupFillStreaming(wss, gateway);
 
 // SEC-03: Warn at startup when PSK is missing (all non-health requests will be rejected)

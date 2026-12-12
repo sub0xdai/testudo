@@ -30,6 +30,9 @@ pub async fn create_key(
     user: AuthenticatedUser,
     req: web::Json<CreateAgentKeyRequest>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     if let Err(errors) = req.validate() {
         return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
             "validation_error",
@@ -89,6 +92,9 @@ pub async fn list_keys(
     app_state: web::Data<AppState>,
     user: AuthenticatedUser,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let rows: Vec<crate::models::agent_key::AgentKeyRow> = sqlx::query_as(
         "SELECT id, user_id, name, key_hash, key_prefix, permissions, \
          created_at, expires_at, last_used_at, is_revoked, revoked_at \
@@ -132,6 +138,9 @@ pub async fn revoke_key(
     user: AuthenticatedUser,
     path: web::Path<uuid::Uuid>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let key_id = path.into_inner();
 
     let result = sqlx::query(
@@ -172,6 +181,9 @@ pub async fn update_key(
     path: web::Path<uuid::Uuid>,
     req: web::Json<UpdateAgentKeyRequest>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.require_siwe() {
+        return Ok(resp);
+    }
     let key_id = path.into_inner();
 
     if let Some(ref name) = req.name {
@@ -215,19 +227,29 @@ pub async fn update_key(
         )));
     }
 
-    // Apply updates
+    if let Some(expires_at) = existing.expires_at {
+        if expires_at < Utc::now() {
+            return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
+                "expired",
+                "Cannot update an expired key",
+            )));
+        }
+    }
+
     let new_name = req.name.as_deref().unwrap_or(&existing.name);
+    let permissions_changed = req.permissions.is_some();
     let new_permissions = match &req.permissions {
         Some(perms) => serde_json::to_value(perms).unwrap_or(existing.permissions),
         None => existing.permissions,
     };
 
     sqlx::query(
-        "UPDATE agent_keys SET name = $1, permissions = $2 WHERE id = $3"
+        "UPDATE agent_keys SET name = $1, permissions = $2 WHERE id = $3 AND user_id = $4",
     )
     .bind(new_name)
     .bind(&new_permissions)
     .bind(key_id)
+    .bind(user.user_id)
     .execute(&app_state.pool)
     .await
     .map_err(|e| {
@@ -235,7 +257,13 @@ pub async fn update_key(
         actix_web::error::ErrorInternalServerError("Failed to update agent key")
     })?;
 
-    tracing::info!("Agent key updated: id={} name='{}'", key_id, new_name);
+    tracing::info!(
+        user_id = %user.user_id,
+        key_id = %key_id,
+        name = %new_name,
+        permissions_changed = permissions_changed,
+        "Agent key updated"
+    );
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "success": true,

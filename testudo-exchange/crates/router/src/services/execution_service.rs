@@ -44,6 +44,29 @@ impl ExecutionService {
         self.shadow_adapter.place_order(order).await
     }
 
+    pub async fn cancel_order_for_user(
+        &self,
+        user_id: uuid::Uuid,
+        order_id: &str,
+        _mode: ExecutionMode,
+    ) -> Result<(), RoutingError> {
+        tracing::info!("Cancelling order {} for user {}", order_id, user_id);
+        self.shadow_adapter
+            .cancel_order_for_user(user_id, order_id)
+            .await
+    }
+
+    pub async fn get_order_status_for_user(
+        &self,
+        user_id: uuid::Uuid,
+        order_id: &str,
+        _mode: ExecutionMode,
+    ) -> Result<OrderResponse, RoutingError> {
+        self.shadow_adapter
+            .get_order_status_for_user(user_id, order_id)
+            .await
+    }
+
     /// Cancel an order via shadow adapter.
     pub async fn cancel_order(
         &self,

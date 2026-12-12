@@ -108,11 +108,8 @@ pub async fn update_risk_config(
     user: AuthenticatedUser,
     req: web::Json<UpdateRiskConfigRequest>,
 ) -> Result<HttpResponse> {
-    if let Err(e) = user.authorize(Action::RiskConfigure, &ActionContext::default()) {
-        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
-            "insufficient_permissions",
-            &format!("{:?}", e),
-        )));
+    if let Err(resp) = user.authorize_or_403(Action::RiskConfigure, &ActionContext::default()) {
+        return Ok(resp);
     }
 
     let cache = PgCacheService::new(app_state.pool.clone());
@@ -172,7 +169,17 @@ pub async fn update_risk_config(
 
     // Save the updated config
     match storage.save(&config).await {
-        Ok(()) => Ok(HttpResponse::Ok().json(RiskConfigResponse::from(config))),
+        Ok(()) => {
+            tracing::info!(
+                user_id = %user.user_id,
+                agent_key_id = ?user.agent_key_id(),
+                account_risk_percent = %config.account_risk_percent,
+                max_leverage = config.max_leverage,
+                require_stop_loss = config.require_stop_loss,
+                "Risk configuration updated"
+            );
+            Ok(HttpResponse::Ok().json(RiskConfigResponse::from(config)))
+        }
         Err(e) => {
             tracing::error!(
                 "Failed to save risk config for user {}: {}",

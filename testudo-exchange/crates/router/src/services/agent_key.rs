@@ -66,9 +66,11 @@ pub async fn resolve_agent_key(
     let hash = sha256_hash(key);
 
     let row: Option<AgentKeyRow> = sqlx::query_as(
-        "SELECT id, user_id, name, key_hash, key_prefix, permissions, \
-         created_at, expires_at, last_used_at, is_revoked, revoked_at \
-         FROM agent_keys WHERE key_hash = $1"
+        "SELECT ak.id, ak.user_id, ak.name, ak.key_hash, ak.key_prefix, ak.permissions, \
+         ak.created_at, ak.expires_at, ak.last_used_at, ak.is_revoked, ak.revoked_at \
+         FROM agent_keys ak \
+         INNER JOIN users u ON u.id = ak.user_id \
+         WHERE ak.key_hash = $1 AND u.is_active = TRUE",
     )
     .bind(&hash)
     .fetch_optional(pool)

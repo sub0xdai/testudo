@@ -151,21 +151,33 @@ pub async fn add_exchange_account(
         return Ok(HttpResponse::BadRequest().json(ErrorResponse::validation_error(errors)));
     }
 
-    // AUTH-03: Enforce ExchangeManage permission for mutation endpoints.
-    if let Err(e) = user.authorize(Action::ExchangeManage, &ActionContext {
-        exchange: Some(&req.exchange_name),
-        ..Default::default()
-    }) {
-        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
-            "insufficient_permissions",
-            &format!("{:?}", e),
-        )));
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(&req.exchange_name),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
     }
 
-    // FR-5.4: Validate credentials — Hyperliquid native or CEX sidecar
     let validated_permissions = if req.exchange_name.eq_ignore_ascii_case(exchanges::HYPERLIQUID) {
-        // Hyperliquid: validate by querying clearinghouseState with the address
-        let query_address = &req.api_key; // api_key stores the Ethereum address for HL
+        let query_address = req.api_key.trim();
+        let signer = req
+            .secret
+            .trim()
+            .parse::<alloy::signers::local::PrivateKeySigner>()
+            .map_err(|_| {
+                actix_web::error::ErrorBadRequest("Invalid Hyperliquid private key format")
+            })?;
+        let derived = format!("{:?}", signer.address());
+        if !derived.eq_ignore_ascii_case(query_address) {
+            return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
+                "validation_failed",
+                "Hyperliquid private key does not match wallet address",
+            )));
+        }
+
         let info_url = app_state.hl_network.info_url();
         let payload = serde_json::json!({ "type": "clearinghouseState", "user": query_address });
         match app_state.hl_http_client.post(info_url).json(&payload).send().await {
@@ -189,6 +201,41 @@ pub async fn add_exchange_account(
             }
         }
     } else {
+        if req.exchange_name.eq_ignore_ascii_case("binance") {
+            match app_state
+                .credential_validator
+                .check_binance_no_withdrawals(&req.api_key, &req.secret)
+                .await
+            {
+                Ok(()) => {}
+                Err(common_utils::adapters::CredentialValidationError::WithdrawalsEnabled) => {
+                    tracing::warn!(
+                        user_id = %user.user_id,
+                        exchange = %req.exchange_name,
+                        "Rejected exchange API key with withdrawal permissions enabled"
+                    );
+                    return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
+                        "withdrawals_enabled",
+                        "API keys with withdrawal permissions are not allowed. Disable withdrawals and retry.",
+                    )));
+                }
+                Err(common_utils::adapters::CredentialValidationError::InvalidCredentials) => {
+                    return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
+                        "validation_failed",
+                        "Invalid Binance API credentials",
+                    )));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        user_id = %user.user_id,
+                        exchange = %req.exchange_name,
+                        error = %e,
+                        "Binance withdrawal-permission check could not complete; falling back to balance check"
+                    );
+                }
+            }
+        }
+
         let creds = SidecarCredentials {
             api_key: req.api_key.clone(),
             secret: req.secret.clone(),
@@ -285,12 +332,33 @@ pub async fn delete_exchange_account(
 ) -> Result<HttpResponse> {
     let account_id = path.into_inner();
 
-    // AUTH-03: Enforce ExchangeManage permission.
-    if let Err(e) = user.authorize(Action::ExchangeManage, &ActionContext::default()) {
-        return Ok(HttpResponse::Forbidden().json(ErrorResponse::new(
-            "insufficient_permissions",
-            &format!("{:?}", e),
+    let exchange_name = app_state
+        .exchange_account_repo
+        .list_by_user(user.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to look up exchange account: {}", e);
+            actix_web::error::ErrorInternalServerError("Failed to delete account")
+        })?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .map(|a| a.exchange_name);
+
+    let Some(exchange_name) = exchange_name else {
+        return Ok(HttpResponse::NotFound().json(ErrorResponse::new(
+            "not_found",
+            "Exchange account not found or not owned by user",
         )));
+    };
+
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(&exchange_name),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
     }
 
     let deleted = app_state
@@ -805,6 +873,10 @@ pub async fn get_exchange_positions(
             _ => actix_web::error::ErrorInternalServerError("Failed to load credentials"),
         })?;
 
+    if let Err(resp) = user.authorize_or_403(Action::AccountRead, &ActionContext::default()) {
+        return Ok(resp);
+    }
+
     // Hyperliquid: use native info API
     if creds.exchange_name.eq_ignore_ascii_case(exchanges::HYPERLIQUID) {
         return get_hyperliquid_positions(account_id, &creds, &app_state).await;
@@ -899,6 +971,17 @@ pub async fn close_exchange_position(
             _ => actix_web::error::ErrorInternalServerError("Failed to load credentials"),
         })?;
 
+    if let Err(resp) = user.authorize_or_403(
+        Action::Trade,
+        &ActionContext {
+            symbol: Some(&body.symbol),
+            exchange: Some(&creds.exchange_name),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
+
     // Opposite side for close: long → sell, short → buy
     let close_side = match body.side.to_lowercase().as_str() {
         "long" => "sell",
@@ -981,7 +1064,15 @@ pub async fn init_agent_wallet(
     app_state: web::Data<AppState>,
     req: web::Json<InitAgentWalletRequest>,
 ) -> Result<HttpResponse> {
-    // Validate wallet address format: 0x + 40 hex chars
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(exchanges::HYPERLIQUID),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
     let addr = req.wallet_address.trim();
     if !is_valid_eth_address(addr) {
         return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
@@ -1071,7 +1162,15 @@ pub async fn approve_data(
     app_state: web::Data<AppState>,
     req: web::Json<ApproveDataRequest>,
 ) -> Result<HttpResponse> {
-    // Check if account is already approved
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(exchanges::HYPERLIQUID),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
     let is_active = app_state
         .exchange_account_repo
         .is_agent_active(req.account_id, user.user_id)
@@ -1141,7 +1240,15 @@ pub async fn approve_agent(
     app_state: web::Data<AppState>,
     req: web::Json<ApproveAgentRequest>,
 ) -> Result<HttpResponse> {
-    // FR-1: Verify account is not already active before submitting to HL API
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(exchanges::HYPERLIQUID),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
     let is_active = app_state
         .exchange_account_repo
         .is_agent_active(req.account_id, user.user_id)
@@ -1269,6 +1376,15 @@ pub async fn migrate_to_agent_wallet(
     app_state: web::Data<AppState>,
     req: web::Json<MigrateToAgentWalletRequest>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(exchanges::HYPERLIQUID),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
     let addr = req.wallet_address.trim();
     if !is_valid_eth_address(addr) {
         return Ok(HttpResponse::BadRequest().json(ErrorResponse::new(
@@ -1336,6 +1452,15 @@ pub async fn revoke_agent(
     path: web::Path<Uuid>,
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
+    if let Err(resp) = user.authorize_or_403(
+        Action::ExchangeManage,
+        &ActionContext {
+            exchange: Some(exchanges::HYPERLIQUID),
+            ..Default::default()
+        },
+    ) {
+        return Ok(resp);
+    }
     let account_id = path.into_inner();
 
     match app_state
@@ -1426,6 +1551,7 @@ mod tests {
                 iat: Utc::now().timestamp() as i64,
                 iss: "https://api.testudo.vip".to_string(),
                 token_type: TokenType::Access,
+                jti: None,
             })
         }
         fn verify_refresh_token(&self, _token: &str) -> Result<TokenClaims, AuthError> {

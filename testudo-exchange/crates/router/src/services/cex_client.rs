@@ -14,15 +14,25 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use thiserror::Error;
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, http::HeaderValue, Message as WsMessage,
+};
 
-/// Configuration for the CEX sidecar connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CexSidecarConfig {
     pub base_url: String,
     pub timeout_secs: u64,
-    /// PSK for sidecar authentication. When set, injected as `X-Internal-Secret` header.
     pub psk: Option<String>,
+}
+
+impl std::fmt::Debug for CexSidecarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CexSidecarConfig")
+            .field("base_url", &self.base_url)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("psk", &self.psk.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl CexSidecarConfig {
@@ -786,8 +796,17 @@ impl CexClient {
         symbols: Vec<String>,
     ) -> Result<broadcast::Receiver<OrderUpdateEvent>, CexClientError> {
         let ws_url = self.ws_url();
+        let mut ws_req = ws_url
+            .into_client_request()
+            .map_err(|e| CexClientError::WebSocketError(format!("Invalid WS URL: {}", e)))?;
+        if let Some(ref psk) = self.psk {
+            let header_val = HeaderValue::from_str(psk).map_err(|e| {
+                CexClientError::WebSocketError(format!("Invalid PSK header: {}", e))
+            })?;
+            ws_req.headers_mut().insert("x-internal-secret", header_val);
+        }
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
             .await
             .map_err(|e| CexClientError::WebSocketError(format!("Connect failed: {}", e)))?;
 

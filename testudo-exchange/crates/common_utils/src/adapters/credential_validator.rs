@@ -30,8 +30,8 @@ pub enum CredentialValidationError {
     InsufficientPermissions { missing: Vec<String> },
     /// Could not reach the exchange
     ExchangeUnreachable(String),
-    /// Hit exchange rate limit
     RateLimited { retry_after_ms: u64 },
+    WithdrawalsEnabled,
 }
 
 impl fmt::Display for CredentialValidationError {
@@ -45,8 +45,18 @@ impl fmt::Display for CredentialValidationError {
             Self::RateLimited { retry_after_ms } => {
                 write!(f, "Rate limited, retry after {}ms", retry_after_ms)
             }
+            Self::WithdrawalsEnabled => {
+                write!(f, "API keys with withdrawal permissions are not allowed")
+            }
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinanceApiRestrictionsResponse {
+    #[serde(default)]
+    enable_withdrawals: bool,
 }
 
 impl std::error::Error for CredentialValidationError {}
@@ -162,6 +172,50 @@ impl CredentialValidator {
             can_read_balances,
             account_type: account.account_type,
         })
+    }
+
+    pub async fn check_binance_no_withdrawals(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<(), CredentialValidationError> {
+        let auth = CCXTAuthenticator::binance(api_key.to_string(), api_secret.to_string())
+            .map_err(|e| CredentialValidationError::ExchangeUnreachable(e.to_string()))?;
+        let signed_query = auth
+            .sign_binance_request(&[])
+            .map_err(|e| CredentialValidationError::ExchangeUnreachable(e.to_string()))?;
+
+        let url = format!(
+            "{}/sapi/v1/account/apiRestrictions?{}",
+            self.binance_base_url, signed_query
+        );
+        let response = self
+            .http_client
+            .get(&url)
+            .header("X-MBX-APIKEY", api_key)
+            .send()
+            .await
+            .map_err(|e| CredentialValidationError::ExchangeUnreachable(e.to_string()))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(CredentialValidationError::InvalidCredentials);
+        }
+        if !status.is_success() {
+            return Err(CredentialValidationError::ExchangeUnreachable(format!(
+                "Unexpected status: {}",
+                status
+            )));
+        }
+
+        let restrictions: BinanceApiRestrictionsResponse = response
+            .json()
+            .await
+            .map_err(|e| CredentialValidationError::ExchangeUnreachable(e.to_string()))?;
+        if restrictions.enable_withdrawals {
+            return Err(CredentialValidationError::WithdrawalsEnabled);
+        }
+        Ok(())
     }
 }
 
