@@ -13,11 +13,11 @@
 
 ### Autonomous Agent Development
 - Make decisions without asking for approval on implementation details.
-- Commit, push, and deploy autonomously when tests pass.
+- Commit, push, and deploy autonomously when verification passes.
 - Iterate until acceptance criteria are met, then signal completion.
 
 ### Quality Over Speed
-- All code must pass linting and tests before commit.
+- All code must pass linting and its verification command before commit.
 - No shortcuts that compromise security or reliability.
 
 ---
@@ -55,14 +55,11 @@
 - Format: `type: description` (feat, fix, refactor, docs, test)
 - No Co-Authored-By, Signed-off-by, or other trailer lines
 
-### Testing Requirements
-- Tests for all public functions
+### Verification Requirements
+- No TDD. Do not write a test before the implementation, and do not aim at a coverage number.
+- Write a test only when explicitly asked, or when the behavior cannot be checked any other way.
+- Verify by running the real path: the binary, the endpoint, the CLI command, the UI flow.
 - Never delete a failing test to make the pipeline pass. Fix the implementation.
-
-### Test-Driven Development (TDD) Protocol
-- If a spec references an existing failing test, do not modify the test. Make the implementation satisfy it.
-- If no test exists, create unit tests to verify your work.
-- Red -> Green -> Refactor: Write failing test, make it pass, then clean up.
 
 ---
 

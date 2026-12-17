@@ -65,16 +65,16 @@ cargo test
 cargo clippy --all-targets
 ```
 
-When ALL phases complete and tests pass, output:
+When ALL phases complete and verification passes, output:
 ```
 <promise>006-PERFORMANCE-OVERHAUL-COMPLETE</promise>
 ```
 
 ## Rules
 
-1. **TDD**: Write/update tests before implementation
+1. **No TDD**: Implement first, then verify each phase by running the affected path
 2. **Incremental**: Complete one FR at a time
-3. **Verify**: Run tests after each change
+3. **Verify**: Run the verification command after each change
 4. **No Shortcuts**: Don't skip requirements
 5. **Document**: Update CHANGELOG.md with changes
 

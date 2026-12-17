@@ -201,9 +201,9 @@ When ALL phases complete and working, output:
 
 ## Rules
 
-1. **TDD**: Write/update tests for backend changes
+1. **No TDD**: Implement first, then verify the affected flow
 2. **Incremental**: Complete one phase at a time
-3. **Verify**: Test after each change
+3. **Verify**: Run the verification command after each change
 4. **No Shortcuts**: Don't skip requirements
 5. **Document**: Update CHANGELOG.md with changes
 

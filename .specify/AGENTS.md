@@ -17,7 +17,7 @@
 
 ## Codex Axioms
 
-- KISS, DRY, SoC, SOLID, TDD (Red-Green-Refactor), Five Whys
+- KISS, DRY, SoC, SOLID, Five Whys
 - `rust_decimal::Decimal` for all financial math — never `f64`
 - `Result<T, E>` everywhere; no `unwrap()` in production code
 
@@ -192,7 +192,8 @@
 
 ## Test / Verification Workflow
 
-- TDD: Red → Pause (map the connections) → Green → Refactor.
+- No TDD, no coverage target. Implement, then verify by running the real path.
+  Write a test only when asked.
 - Background `run_in_background: true` Bash tasks must use absolute paths —
   the background runner CWD differs from the session CWD. `cd <relative>
   && cmd` silently fails with `no such file or directory`.

@@ -39,17 +39,17 @@ End with why this spec is the right fix.}
 
 ### Vertical Checkpoints
 
-Break implementation into vertical slices. Each checkpoint is independently testable and committable.
+Break implementation into vertical slices. Each checkpoint is independently verifiable and committable.
 
 | Checkpoint | Scope | Validates |
 |------------|-------|-----------|
-| CP-1 | {End-to-end slice with mock/minimal data} | {What you can test} |
-| CP-2 | {Real backend/data for CP-1 slice} | {Integration test} |
-| CP-3 | {Next slice end-to-end} | {What you can test} |
+| CP-1 | {End-to-end slice with mock/minimal data} | {What you can verify} |
+| CP-2 | {Real backend/data for CP-1 slice} | {Real backend verification} |
+| CP-3 | {Next slice end-to-end} | {What you can verify} |
 
 ### {Section 1 — e.g. Key Types, Architecture}
 
-{Describe the design. Include code blocks for key types, structs, interfaces. LEAD WITH TDD, ensure test coverage}
+{Describe the design. Include code blocks for key types, structs, interfaces. No TDD, no coverage target.}
 
 ```rust
 // or typescript, bash, etc.
@@ -85,7 +85,7 @@ pub struct ExampleStruct {
 
 - [ ] {Criterion directly tied to an FR}
 - [ ] {Criterion directly tied to an FR}
-- [ ] {Error path tested}
+- [ ] {Error path handled}
 - [ ] {Verification command passes: `cargo clippy --all-targets && cargo test` or `bun run build`}
 
 ---
